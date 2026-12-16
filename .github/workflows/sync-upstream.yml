@@ -70,29 +70,37 @@ jobs:
             echo 'changed=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          conflict=false
           if git show-ref --verify --quiet "refs/remotes/origin/$SYNC_BRANCH"; then
             git switch -c "$SYNC_BRANCH" "origin/$SYNC_BRANCH"
-            if ! git merge --no-edit "$base"; then
-              git merge --abort
-              conflict=true
-            fi
           else
             git switch -c "$SYNC_BRANCH" "$base"
           fi
-          if [ "$conflict" = false ] && ! git merge --no-edit "$upstream"; then
-            git merge --abort
-            conflict=true
+          # Keep the fork's workflows intact. Never push a raw upstream conflict branch.
+          for ref in "$base" "$upstream"; do
+            if ! git merge --no-edit "$ref"; then
+              {
+                echo "### Manual merge required"
+                echo "Fork $base and upstream $upstream. Failed to merge $ref into $SYNC_BRANCH."
+                git diff --name-only --diff-filter=U | sed 's/^/    /'
+              } >> "$GITHUB_STEP_SUMMARY"
+              git merge --abort
+              echo "::error::Merge blocked. See the summary for affected files. No proposal pushed."
+              exit 1
+            fi
+          done
+          workflows=$(git diff --name-only "$base" HEAD -- .github/workflows)
+          if [ -n "$workflows" ]; then
+            {
+              echo "### Workflow changes require a maintainer push"
+              echo "Fork $base and upstream $upstream"
+              printf '%s\n' "$workflows" | sed 's/^/    /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Workflow changes require manual review. No proposal pushed."
+            exit 1
           fi
-          if [ "$conflict" = true ]; then
-            SYNC_BRANCH="codex/upstream-conflict-${upstream:0:12}-${base:0:8}"
-            git switch -c "$SYNC_BRANCH" "$upstream"
-          else
-            git submodule sync --recursive
-            git submodule update --init --recursive
-          fi
+          git submodule sync --recursive
+          git submodule update --init --recursive
           echo "branch=$SYNC_BRANCH" >> "$GITHUB_OUTPUT"
-          echo "conflict=$conflict" >> "$GITHUB_OUTPUT"
           echo 'changed=true' >> "$GITHUB_OUTPUT"
       - name: Classify the complete proposed update
         if: steps.merge.outputs.changed == 'true'
@@ -117,7 +125,7 @@ jobs:
           gh auth setup-git
           git push origin "HEAD:refs/heads/$SYNC_BRANCH"
           printf '\nValidation run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$RUNNER_TEMP/upstream-policy.json.md"
-          printf '\nChecks are pending, or skipped if this proposal has a merge conflict.\n' >> "$RUNNER_TEMP/upstream-policy.json.md"
+          printf '\nSee the linked run for validation status. Sensitive changes require manual review.\n' >> "$RUNNER_TEMP/upstream-policy.json.md"
           pr=$(gh pr list --head "$SYNC_BRANCH" --base "$DEFAULT_BRANCH" --state open --json url --jq '.[0].url // empty')
           if [ -z "$pr" ]; then
             pr=$(gh pr create --head "$SYNC_BRANCH" --base "$DEFAULT_BRANCH" --title 'Merge upstream Questionable updates' --body-file "$RUNNER_TEMP/upstream-policy.json.md")
@@ -127,10 +135,10 @@ jobs:
           echo "url=$pr" >> "$GITHUB_OUTPUT"
           echo "$pr" >> "$GITHUB_STEP_SUMMARY"
       - name: Build the proposed merge
-        if: steps.merge.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
+        if: steps.merge.outputs.changed == 'true'
         uses: ./.github/actions/build
       - name: Run configuration, policy and packaging regression checks
-        if: steps.merge.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
+        if: steps.merge.outputs.changed == 'true'
         shell: pwsh
         run: |
           python -m unittest discover -s tests -p 'test_*.py' -v
@@ -140,7 +148,7 @@ jobs:
           dotnet test QuestPaths.JsonValidator/QuestPaths.JsonValidator.csproj -c Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Merge only a routine update that passed every check
-        if: success() && steps.merge.outputs.changed == 'true' && steps.merge.outputs.conflict == 'false'
+        if: success() && steps.merge.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -153,6 +161,17 @@ jobs:
           printf '\nBuild, configuration regressions, policy regressions and package validation PASSED.\n' >> "$RUNNER_TEMP/upstream-policy.json.md"
           gh pr edit "$PR_URL" --body-file "$RUNNER_TEMP/upstream-policy.json.md"
           python "$RUNNER_TEMP/upstream-tools/merge_routine_upstream.py" --policy "$RUNNER_TEMP/upstream-policy.json" --default-branch "$DEFAULT_BRANCH" --sync-branch "$SYNC_BRANCH" --pr "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report failed validation on the proposal
+        if: failure() && steps.pr.outputs.url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '\n**Upstream sync failed.** See the linked run for the failing step.\n' >> "$RUNNER_TEMP/upstream-policy.json.md"
+          gh pr edit "$PR_URL" --body-file "$RUNNER_TEMP/upstream-policy.json.md"
       - name: Explain a failed validation
         if: failure()
         shell: bash
