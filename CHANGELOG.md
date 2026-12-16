@@ -1,1 +1,1 @@
-- Bug fix: Don't leave party if qst not configured to run solo instances -alydev
+- Fix seasonal ipc trying to do completed seasonal quests - Kage
